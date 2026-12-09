@@ -147,6 +147,44 @@ test("warm stops after incomplete payload and preserves completed cache entries"
   assert.equal(run.receipts.at(-1).networkBytes, 29);
 });
 
+test("files boxed by an earlier preview offset the same edition download", async () => {
+  const previewed = new Set(["index", "quay-article", "quay-stations"]);
+  const basics = preparationSet(morning, "basic");
+  const boxed = basics.filter(asset => previewed.has(asset.id));
+  const fetched = [];
+  const saved = [];
+  const vault = {
+    inventory: async () => [{
+      edition: morning.id,
+      entries: boxed.map(asset => ({ url: asset.url, bytes: asset.bytes, storedAt: 7 }))
+    }],
+    read: async () => new Response(new Uint8Array(1)),
+    save: async (edition, asset) => { saved.push(asset.id); }
+  };
+  const run = await prepareEdition({
+    manifest: morning, profile: "basic", vault,
+    journal: { begin: async () => {}, finish: async () => {} },
+    fetcher: async path => {
+      fetched.push(path);
+      const file = await readFile(new URL("../dist" + path, import.meta.url));
+      return new Response(file);
+    }
+  });
+  assert.equal(run.status, "complete");
+  const receipts = new Map(run.receipts.map(row => [row.asset, row]));
+  for (const asset of boxed) {
+    assert.equal(receipts.get(asset.id).source, "resident");
+    assert.equal(receipts.get(asset.id).networkBytes, 0);
+  }
+  const rest = basics.filter(asset => !previewed.has(asset.id));
+  for (const asset of rest) {
+    assert.equal(receipts.get(asset.id).source, "network");
+    assert.equal(receipts.get(asset.id).networkBytes, asset.bytes);
+  }
+  assert.deepEqual([...fetched].sort(), rest.map(asset => asset.url).sort());
+  assert.deepEqual(saved.sort(), rest.map(asset => asset.id).sort());
+});
+
 test("server distinguishes online preview, unattached offline URL and resource ledger", async () => {
   const host = await startHost();
   try {

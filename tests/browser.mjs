@@ -69,6 +69,19 @@ const evening = "harbor-evening";
 try {
   browser = await startBrowser();
   const { client } = browser;
+  await client.command("Page.navigate", { url: host.origin + "/preview/" + morning + "/" });
+  assert.match(await readMarkup(client), /上午版/);
+  const previewUncontrolled = await client.evaluate("navigator.serviceWorker.controller === null");
+  assert.equal(previewUncontrolled, true);
+  const previewWindow = await until(async () => {
+    const report = reportWindow(0);
+    return report.requests === 6 && report;
+  }, "direct preview fetches shell and first chapter");
+  assert.ok(previewWindow.rows.some(row => row.url.endsWith("/quay-stations.json")));
+  assert.ok(previewWindow.rows.some(row => row.url.endsWith("/quay-article.json")));
+  assert.ok(previewWindow.rows.some(row => row.url.endsWith("/index.json")));
+  assert.equal(previewWindow.rows.some(row => row.url.includes("ridge")), false);
+
   await client.command("Page.navigate", { url: host.origin + "/" });
   const control = await until(() => client.evaluate(
     "document.querySelector('#worker-status')?.textContent.includes('已接管') && navigator.serviceWorker.controller.scriptURL"
@@ -77,17 +90,36 @@ try {
     const state = await client.evaluate(command({ action: "snapshot" }));
     return state.editions.length === 2 && state;
   }, "catalog registration");
-  assert.equal(cold.occupancy.length, 0);
+  assert.equal(cold.occupancy.length, 1);
+  assert.equal(cold.occupancy[0].edition, morning);
+  assert.equal(cold.occupancy[0].files, 3);
   assert.equal(cold.editions.some(row => row.decision.open), false);
+  const blocked = await client.evaluate(command({ action: "open", edition: morning }));
+  assert.equal(blocked.open, false);
+  assert.equal(blocked.reason, "unprepared");
   const firstPage = await observePage(client);
 
+  const beforeFirstWarm = host.ledger.report().cursor;
   const a = await prepare(client, morning, "#start-warm");
+  assert.equal(a.status, "complete");
   assert.ok(a.cost.networkBytes > 0);
-  assert.equal(a.cost.residentBytes, 0);
   assert.equal(a.cost.copyBytes, 0);
-  const firstWarm = reportWindow(0);
+  assert.equal(a.cost.residentBytes, cold.occupancy[0].totalBytes);
+  const receipts = new Map(a.receipts.map(row => [row.asset, row]));
+  assert.equal(receipts.get("index").source, "resident");
+  assert.equal(receipts.get("quay-article").source, "resident");
+  assert.equal(receipts.get("quay-stations").source, "resident");
+  assert.equal(receipts.get("quay-stations").networkBytes, 0);
+  assert.equal(receipts.get("ridge-article").source, "network");
+  assert.equal(receipts.get("ridge-stations").source, "network");
+  assert.ok(receipts.get("ridge-stations").networkBytes > 0);
+  const firstWarm = reportWindow(beforeFirstWarm);
+  assert.equal(firstWarm.rows.some(row => row.url.endsWith("/quay-stations.json")), false);
+  assert.equal(firstWarm.rows.some(row => row.url.endsWith("/quay-article.json")), false);
+  assert.equal(firstWarm.rows.some(row => row.url.endsWith("/index.json")), false);
+  assert.ok(firstWarm.rows.some(row => row.url.endsWith("/ridge-stations.json")));
   assert.equal(firstWarm.completedBytes, a.cost.networkBytes);
-  assert.equal(firstWarm.requests, a.cost.completed);
+  assert.equal(firstWarm.requests, a.receipts.filter(row => row.source === "network").length);
 
   const cursor = host.ledger.report().cursor;
   const bPlan = await client.evaluate(command({ action: "plan", edition: evening, profile: "basic" }));
@@ -188,6 +220,12 @@ try {
     checkedAt: new Date().toISOString(),
     origin: host.origin,
     workerController: control,
+    previewOffset: {
+      uncontrolled: previewUncontrolled,
+      network: previewWindow,
+      boxed: cold.occupancy[0],
+      openBeforePrepare: { open: blocked.open, reason: blocked.reason }
+    },
     firstPage, firstWarm: { run: a, network: firstWarm },
     switchWarm: { run: b, network: switchWarm },
     repeatWarm: { run: repeat, network: repeatWarm },
@@ -211,6 +249,7 @@ try {
   }
   console.log(JSON.stringify({
     browser: output.browser,
+    previewOffset: [previewWindow.requests, cold.occupancy[0].files, a.cost.residentBytes],
     first: [firstWarm.requests, firstWarm.completedBytes],
     switched: [switchWarm.requests, switchWarm.completedBytes, b.cost.copyBytes],
     repeated: [repeatWarm.requests, repeat.cost.residentBytes],

@@ -8,6 +8,10 @@ const refs = {
 const text = new Intl.NumberFormat("zh-CN");
 const base = new URL("./", location.href);
 const online = base.pathname.startsWith("/preview/");
+const edition = online ? base.pathname.split("/")[2] : null;
+// 与 storage/vault.mjs 相同的版本箱名，预览抵扣直接写入同一设备箱
+const boxPrefix = "offline-cache-flow.resources.v1.";
+let assets = null;
 let index;
 let revision = 0;
 let current = null;
@@ -30,10 +34,67 @@ function status(message) {
   return notice;
 }
 
+async function loadManifest() {
+  try {
+    const response = await fetch("/releases/" + edition + ".json", { cache: "no-store" });
+    if (!response.ok) return;
+    const manifest = await response.json();
+    if (manifest?.id !== edition || !Array.isArray(manifest.assets)) return;
+    const map = new Map();
+    for (const row of manifest.assets) {
+      if (row && typeof row.id === "string" && typeof row.url === "string" &&
+          Number.isSafeInteger(row.bytes) && row.bytes > 0 &&
+          typeof row.digest === "string" && typeof row.type === "string") {
+        map.set(row.id, row);
+      }
+    }
+    assets = map;
+  } catch {
+    // 清单不可读时只在线阅读，本次不做设备抵扣
+  }
+}
+
+// 在线预览完整读到的资源写入本版设备箱，随后准备同版时按本箱命中抵扣下载
+async function storeRead(id, buffer) {
+  try {
+    const meta = assets?.get(id);
+    const storage = globalThis.caches;
+    if (!meta || !storage || buffer.byteLength !== meta.bytes) return;
+    const hash = await crypto.subtle.digest("SHA-256", buffer);
+    const digest = [...new Uint8Array(hash)]
+      .map(byte => byte.toString(16).padStart(2, "0")).join("");
+    if (digest !== meta.digest) return;
+    const box = await storage.open(boxPrefix + edition);
+    await box.put(new URL(meta.url, location.origin).href, new Response(buffer, {
+      headers: {
+        "content-type": meta.type,
+        "x-stored-bytes": String(buffer.byteLength),
+        "x-stored-at": String(Date.now()),
+        "cache-control": "no-store"
+      }
+    }));
+  } catch {
+    // 抵扣失败不影响在线阅读
+  }
+}
+
 async function file(name) {
   const response = await fetch(new URL("file/" + name, base), { cache: "no-store" });
   if (!response.ok) throw new Error("该资料暂不可读 (" + response.status + ")");
-  return response.json();
+  if (!online) return response.json();
+  const buffer = await response.arrayBuffer();
+  await storeRead(name, buffer);
+  return JSON.parse(new TextDecoder().decode(buffer));
+}
+
+async function legendSource(id) {
+  const address = new URL("file/" + id, base);
+  if (!online || !assets) return address.href;
+  const response = await fetch(address, { cache: "no-store" });
+  if (!response.ok) throw new Error("该资料暂不可读 (" + response.status + ")");
+  const buffer = await response.arrayBuffer();
+  await storeRead(id, buffer);
+  return URL.createObjectURL(new Blob([buffer], { type: assets.get(id)?.type ?? "image/svg+xml" }));
 }
 
 function showDirectory() {
@@ -179,8 +240,8 @@ function buildLegend(chapter, target, requestId) {
     detail.textContent = "正在读图例…";
     const image = new Image();
     image.alt = chapter.label + "区段示意";
-    image.src = new URL("file/" + chapter.legend, base);
     try {
+      image.src = await legendSource(chapter.legend);
       await image.decode();
       if (revision !== requestId) return;
       panel.append(image);
@@ -246,6 +307,7 @@ async function navigateChapter() {
 async function initialize() {
   refs.mode.textContent = online ? "在线预览" : "设备版本箱";
   try {
+    if (online) await loadManifest();
     index = await file("index");
     refs.title.textContent = index.title;
     document.title = index.title + " · 现场线路手册";
